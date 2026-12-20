@@ -1,0 +1,28 @@
+services:
+  - type: web
+    name: jam3iya-wa
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: WA_PHONE
+        value: "201023116355"
+      - key: WA_ALLOW_ORIGINS
+        value: "https://jam3iya-mobile.pages.dev"
+      - key: WA_AUTH_STORE
+        value: "supabase"
+      - key: WA_MAX_PER_HOUR
+        value: "30"
+      - key: WA_MAX_PER_DAY
+        value: "120"
+      - key: WA_MIN_GAP_MS
+        value: "8000"
+      - key: WA_API_TOKEN
+        sync: false
+      - key: WA_SETUP_TOKEN
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_KEY
+        sync: false
