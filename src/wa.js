@@ -1,0 +1,247 @@
+import pino from 'pino';
+import QRCode from 'qrcode';
+import baileys, {
+  useMultiFileAuthState,
+  fetchLatestBaileysVersion,
+  DisconnectReason,
+  jidNormalizedUser,
+} from 'baileys';
+import { hydrate, startMirror } from './store.js';
+
+const makeWASocket = baileys;
+
+export class NotConnectedError extends Error {
+  constructor(message = 'WhatsApp is not connected yet') {
+    super(message);
+    this.name = 'NotConnectedError';
+    this.statusCode = 503;
+  }
+}
+
+export function toJid(input) {
+  const digits = String(input || '').replace(/\D/g, '');
+  if (!digits) throw Object.assign(new Error('recipient number is empty'), { statusCode: 400 });
+  let n = digits;
+  if (n.startsWith('00')) n = n.slice(2);
+  if (n.length === 11 && n.startsWith('0')) n = `20${n.slice(1)}`; // Egyptian local form
+  if (n.length === 10 && n.startsWith('1')) n = `20${n}`; // Egyptian mobile without the 0
+  if (n.length < 10 || n.length > 15) {
+    throw Object.assign(new Error('recipient number looks wrong'), { statusCode: 400 });
+  }
+  return `${n}@s.whatsapp.net`;
+}
+
+export class WaService {
+  constructor(cfg, log = console.log) {
+    this.cfg = cfg;
+    this.log = log;
+    this.sock = null;
+    this.starting = false;
+    this.state = 'idle';
+    this.me = null;
+    this.qr = null;
+    this.qrSvg = null;
+    this.qrAt = null;
+    this.pairing = null;
+    this.lastError = null;
+    this.startedAt = Date.now();
+    this.reconnectTimer = null;
+    this.mirror = null;
+    this.queue = Promise.resolve();
+    this.sends = [];
+  }
+
+  status() {
+    const now = Date.now();
+    const hourAgo = now - 3600_000;
+    const dayAgo = now - 24 * 3600_000;
+    return {
+      state: this.state,
+      connected: this.state === 'open',
+      me: this.me,
+      phone: this.cfg.phone,
+      qr: this.qr
+        ? { available: true, at: this.qrAt, expiresInMs: Math.max(0, 60_000 - (now - this.qrAt)), svg: this.qrSvg }
+        : { available: false },
+      pairing: this.pairing
+        ? { code: this.pairing.code, requestedAt: this.pairing.at, expiresAt: this.pairing.expiresAt }
+        : null,
+      lastError: this.lastError,
+      sends: {
+        lastHour: this.sends.filter((t) => t > hourAgo).length,
+        last24h: this.sends.filter((t) => t > dayAgo).length,
+        limitPerHour: this.cfg.perHour,
+        limitPerDay: this.cfg.perDay,
+      },
+      uptimeSeconds: Math.round((now - this.startedAt) / 1000),
+    };
+  }
+
+  async start() {
+    if (this.cfg.authStore === 'supabase') {
+      try {
+        await hydrate(this.cfg.authDir, this.cfg, this.log);
+      } catch (err) {
+        this.log(`hydrate failed, starting with an empty session: ${err.message}`);
+      }
+      this.mirror = startMirror(this.cfg.authDir, this.cfg, this.log);
+    }
+    await this.connect();
+  }
+
+  async connect() {
+    if (this.starting || this.sock) return;
+    this.starting = true;
+    this.state = 'connecting';
+    try {
+      const { state, saveCreds } = await useMultiFileAuthState(this.cfg.authDir);
+      let version;
+      try {
+        ({ version } = await fetchLatestBaileysVersion());
+      } catch {
+        version = undefined;
+      }
+      const sock = makeWASocket({
+        version,
+        auth: state,
+        logger: pino({ level: 'silent' }),
+        browser: ['Jam3iya', 'Desktop', '1.0'],
+        markOnlineOnConnect: false,
+        syncFullHistory: false,
+        getMessage: async () => undefined,
+      });
+      this.sock = sock;
+      sock.ev.on('creds.update', saveCreds);
+
+      sock.ev.on('connection.update', async (update) => {
+        const { connection, lastDisconnect, qr } = update;
+        if (qr) {
+          this.qr = qr;
+          this.qrAt = Date.now();
+          this.state = 'qr';
+          try {
+            this.qrSvg = await QRCode.toString(qr, { type: 'svg', margin: 1, width: 320 });
+          } catch (err) {
+            this.log(`qr render failed: ${err.message}`);
+          }
+        }
+        if (connection === 'connecting') this.state = this.qr ? 'qr' : 'connecting';
+        if (connection === 'open') {
+          this.state = 'open';
+          this.me = jidNormalizedUser(sock.user?.id || '');
+          this.qr = null;
+          this.qrSvg = null;
+          this.pairing = null;
+          this.lastError = null;
+          this.log(`connected as ${this.me}`);
+        }
+        if (connection === 'close') {
+          const code = lastDisconnect?.error?.output?.statusCode;
+          const loggedOut = code === DisconnectReason.loggedOut;
+          if (this.sock === sock) this.sock = null;
+          this.qr = null;
+          this.qrSvg = null;
+          this.state = loggedOut ? 'logged_out' : 'closed';
+          this.lastError = `${code || 'unknown'}: ${lastDisconnect?.error?.message || 'connection closed'}`;
+          this.log(`connection closed (${this.lastError})`);
+          if (loggedOut) return;
+          // A pending pairing code is invalidated by a restart, so wait it out.
+          const pairingPending = this.pairing && Date.now() < this.pairing.expiresAt;
+          const waitMs = pairingPending ? Math.max(3000, this.pairing.expiresAt - Date.now()) : 3000;
+          clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = setTimeout(() => this.connect().catch((e) => this.log(`reconnect: ${e.message}`)), waitMs);
+          this.reconnectTimer.unref?.();
+        }
+      });
+    } catch (err) {
+      this.lastError = err.message;
+      this.state = 'error';
+      this.log(`connect failed: ${err.message}`);
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = setTimeout(() => this.connect(), 5000);
+      this.reconnectTimer.unref?.();
+    } finally {
+      this.starting = false;
+    }
+  }
+
+  async requestPairingCode(phone = this.cfg.phone) {
+    if (this.state === 'open') {
+      throw Object.assign(new Error('already connected as a device; nothing to link'), { statusCode: 409 });
+    }
+    if (this.pairing && Date.now() < this.pairing.expiresAt) {
+      return { code: this.pairing.code, expiresAt: this.pairing.expiresAt, reused: true };
+    }
+    if (!this.sock) {
+      await this.connect();
+    }
+    // Give the socket a moment to reach WhatsApp before asking for the code.
+    const deadline = Date.now() + 15_000;
+    while (!this.sock && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    if (!this.sock) throw new NotConnectedError('socket is not up yet; try again in a few seconds');
+    const digits = String(phone).replace(/\D/g, '');
+    let code;
+    try {
+      code = await this.sock.requestPairingCode(digits);
+    } catch (first) {
+      // The socket may still be settling; one retry covers that without spamming WhatsApp.
+      await new Promise((r) => setTimeout(r, 2000));
+      if (!this.sock) throw first;
+      code = await this.sock.requestPairingCode(digits);
+    }
+    const expiresAt = Date.now() + 120_000;
+    this.pairing = { code, at: Date.now(), expiresAt, phone: digits };
+    this.state = 'pairing';
+    return { code, expiresAt };
+  }
+
+  waitForOpen(timeoutMs = 20_000) {
+    if (this.state === 'open' && this.sock) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const started = Date.now();
+      const timer = setInterval(() => {
+        if (this.state === 'open' && this.sock) {
+          clearInterval(timer);
+          resolve(true);
+        } else if (Date.now() - started > timeoutMs) {
+          clearInterval(timer);
+          resolve(false);
+        }
+      }, 500);
+      timer.unref?.();
+    });
+  }
+
+  async sendImage({ to, buffer, caption = '', mimetype = 'image/jpeg' }) {
+    const jid = toJid(to);
+    const run = async () => {
+      // A host that sleeps on idle wakes up before the socket reconnects; give it a moment.
+      // Only for states where a reconnect is already on its way; 'qr' and 'logged_out' need the user.
+      if (['closed', 'connecting', 'error', 'idle'].includes(this.state)) await this.waitForOpen(20_000);
+      if (this.state !== 'open' || !this.sock) throw new NotConnectedError();
+      const sent = await this.sock.sendMessage(jid, { image: buffer, caption, mimetype });
+      this.sends.push(Date.now());
+      const cutoff = Date.now() - 24 * 3600_000;
+      this.sends = this.sends.filter((t) => t > cutoff);
+      return { id: sent?.key?.id || null, to: jid };
+    };
+    const result = this.queue.then(run, run);
+    this.queue = result.catch(() => {});
+    return result;
+  }
+
+  async logout() {
+    if (this.sock) {
+      try {
+        await this.sock.logout();
+      } catch (err) {
+        this.log(`logout: ${err.message}`);
+      }
+    }
+    this.state = 'logged_out';
+    this.pairing = null;
+    this.qr = null;
+  }
+}
