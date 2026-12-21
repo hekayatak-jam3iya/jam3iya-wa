@@ -6,7 +6,7 @@ import baileys, {
   DisconnectReason,
   jidNormalizedUser,
 } from 'baileys';
-import { hydrate, startMirror } from './store.js';
+import { hydrate, startMirror, hydratePg, startMirrorPg, pgPool } from './store.js';
 
 const makeWASocket = baileys;
 
@@ -85,6 +85,14 @@ export class WaService {
         this.log(`hydrate failed, starting with an empty session: ${err.message}`);
       }
       this.mirror = startMirror(this.cfg.authDir, this.cfg, this.log);
+    } else if (this.cfg.authStore === 'postgres') {
+      this.pool = pgPool();
+      try {
+        await hydratePg(this.pool, this.cfg.pgTable, this.cfg.authDir, this.log);
+      } catch (err) {
+        this.log(`postgres hydrate failed, starting with an empty session: ${err.message}`);
+      }
+      this.mirror = startMirrorPg(this.pool, this.cfg.pgTable, this.cfg.authDir, this.log);
     }
     await this.connect();
   }
