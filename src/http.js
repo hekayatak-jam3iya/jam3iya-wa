@@ -52,16 +52,37 @@ export function createApp({ wa, cfg, log = () => {} }) {
     next();
   };
 
+  // Deliberately tiny: the app pings this every minute and it must stay cheap.
   app.get('/health', (req, res) => {
+    res.json({ ok: true });
+  });
+
+  // Everything the app needs to draw the linking screen itself, with the API token.
+  app.get('/qr-data', apiAuth, (req, res) => {
     const s = wa.status();
-    res.json({ ok: true, state: s.state, connected: s.connected, uptimeSeconds: s.uptimeSeconds });
+    res.json({
+      ok: true,
+      state: s.state,
+      connected: s.connected,
+      me: s.me,
+      phone: s.phone,
+      qr: s.qr.available ? { available: true, svg: s.qr.svg, data: wa.qrData || null } : { available: false },
+      pairing: s.pairing,
+    });
   });
 
   app.get('/api/state', setupAuth, (req, res) => {
     res.json({ ok: true, ...wa.status() });
   });
 
-  app.post('/pair', setupAuth, async (req, res) => {
+  // The app can ask for a pairing code with its API token too, not only the setup token.
+  const pairAuth = (req, res, next) => {
+    const token = tokenFrom(req);
+    if (safeEqual(token, cfg.apiToken) || safeEqual(token, cfg.setupToken || cfg.apiToken)) return next();
+    return res.status(401).json({ ok: false, error: 'unauthorized' });
+  };
+
+  app.post('/pair', pairAuth, async (req, res) => {
     try {
       const phone = req.body?.phone || cfg.phone;
       const out = await wa.requestPairingCode(phone);
