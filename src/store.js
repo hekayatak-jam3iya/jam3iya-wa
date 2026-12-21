@@ -66,7 +66,16 @@ export function startMirror(dir, cfg, log = () => {}) {
 /* --------------------------------- Postgres -------------------------------- */
 
 export function pgPool() {
-  return new pg.Pool({ max: 2, ssl: { rejectUnauthorized: false } });
+  // Read env at construction time: pg snapshots its defaults when the module loads.
+  return new pg.Pool({
+    max: 2,
+    ssl: { rejectUnauthorized: false },
+    host: process.env.PGHOST,
+    user: process.env.PGUSER,
+    password: process.env.PGPASSWORD,
+    database: process.env.PGDATABASE,
+    port: Number(process.env.PGPORT || 5432),
+  });
 }
 
 export async function hydratePg(pool, table, dir, log = () => {}) {
