@@ -1,15 +1,24 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import pg from 'pg';
 
-// Keeps the Baileys multi-file auth state on a host whose disk is wiped on restart.
-// Files live in WA_AUTH_DIR as usual; this mirrors every file into a Supabase table
-// (columns: key text primary key, value text, updated_at timestamptz) as base64 text.
-// No SDK: plain REST calls.
+// Keeps the Baileys multi-file auth state somewhere that survives a host that wipes its disk.
+// Two backends:
+//   supabase  – REST calls into a table (key text primary key, value text, updated_at timestamptz)
+//   postgres  – direct connection (pg reads PGHOST/PGUSER/PGPASSWORD/PGDATABASE/PGPORT/PGSSLMODE from env)
+// The local directory stays the working copy; the database is a mirror of it.
 
 const hash = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
 
-function headers(cfg) {
+const safeTable = (name) => {
+  if (!/^[A-Za-z_][A-Za-z0-9_.]*$/.test(name)) throw new Error(`bad table name: ${name}`);
+  return name;
+};
+
+/* ------------------------------- Supabase REST ------------------------------- */
+
+function restHeaders(cfg) {
   return {
     apikey: cfg.supabaseKey,
     authorization: `Bearer ${cfg.supabaseKey}`,
@@ -20,41 +29,94 @@ function headers(cfg) {
 export async function hydrate(dir, cfg, log = () => {}) {
   fs.mkdirSync(dir, { recursive: true });
   const url = `${cfg.supabaseUrl}/rest/v1/${cfg.supabaseTable}?select=key,value`;
-  const res = await fetch(url, { headers: headers(cfg) });
+  const res = await fetch(url, { headers: restHeaders(cfg) });
   if (!res.ok) throw new Error(`hydrate failed: HTTP ${res.status} ${await res.text()}`);
   const rows = await res.json();
   let written = 0;
   for (const row of rows) {
-    const target = path.join(dir, path.basename(row.key));
     const buf = Buffer.from(row.value || '', 'base64');
     if (buf.length === 0) continue;
-    fs.writeFileSync(target, buf);
+    fs.writeFileSync(path.join(dir, path.basename(row.key)), buf);
     written += 1;
   }
-  log(`auth state hydrated: ${written} file(s)`);
+  log(`auth state hydrated from supabase: ${written} file(s)`);
   return written;
 }
 
 export function startMirror(dir, cfg, log = () => {}) {
-  const pushed = new Map(); // key -> sha256
-  let stopped = false;
-
-  async function upsert(key, buf) {
-    const res = await fetch(`${cfg.supabaseUrl}/rest/v1/${cfg.supabaseTable}`, {
+  const table = safeTable(cfg.supabaseTable);
+  const upsert = async (key, buf) => {
+    const res = await fetch(`${cfg.supabaseUrl}/rest/v1/${table}`, {
       method: 'POST',
-      headers: { ...headers(cfg), prefer: 'resolution=merge-duplicates,return=minimal' },
+      headers: { ...restHeaders(cfg), prefer: 'resolution=merge-duplicates,return=minimal' },
       body: JSON.stringify([{ key, value: buf.toString('base64'), updated_at: new Date().toISOString() }]),
     });
     if (!res.ok) throw new Error(`upsert ${key}: HTTP ${res.status} ${await res.text()}`);
-  }
-
-  async function remove(key) {
-    const res = await fetch(
-      `${cfg.supabaseUrl}/rest/v1/${cfg.supabaseTable}?key=eq.${encodeURIComponent(key)}`,
-      { method: 'DELETE', headers: { ...headers(cfg), prefer: 'return=minimal' } },
-    );
+  };
+  const remove = async (key) => {
+    const res = await fetch(`${cfg.supabaseUrl}/rest/v1/${table}?key=eq.${encodeURIComponent(key)}`, {
+      method: 'DELETE',
+      headers: { ...restHeaders(cfg), prefer: 'return=minimal' },
+    });
     if (!res.ok) throw new Error(`delete ${key}: HTTP ${res.status}`);
+  };
+  return mirror(dir, { upsert, remove }, log);
+}
+
+/* --------------------------------- Postgres -------------------------------- */
+
+export function pgPool() {
+  return new pg.Pool({ max: 2, ssl: { rejectUnauthorized: false } });
+}
+
+export async function hydratePg(pool, table, dir, log = () => {}) {
+  fs.mkdirSync(dir, { recursive: true });
+  const { rows } = await pool.query(`select key, value from ${safeTable(table)}`);
+  let written = 0;
+  for (const row of rows) {
+    const buf = Buffer.from(row.value || '', 'base64');
+    if (buf.length === 0) continue;
+    fs.writeFileSync(path.join(dir, path.basename(row.key)), buf);
+    written += 1;
   }
+  log(`auth state hydrated from postgres: ${written} file(s)`);
+  return written;
+}
+
+export function startMirrorPg(pool, table, dir, log = () => {}) {
+  const t = safeTable(table);
+  const upsert = async (key, buf) => {
+    await pool.query(
+      `insert into ${t} (key, value, updated_at) values ($1, $2, now())
+       on conflict (key) do update set value = excluded.value, updated_at = now()`,
+      [key, buf.toString('base64')],
+    );
+  };
+  const remove = async (key) => {
+    await pool.query(`delete from ${t} where key = $1`, [key]);
+  };
+  const m = mirror(dir, { upsert, remove }, log);
+
+  // A free database pauses after a week without activity; a cheap query keeps it awake.
+  const beat = setInterval(() => {
+    pool.query('select 1').catch((err) => log(`db heartbeat: ${err.message}`));
+  }, 6 * 3600_000);
+  beat.unref?.();
+
+  const stop = m.stop;
+  return {
+    stop() {
+      stop();
+      clearInterval(beat);
+    },
+  };
+}
+
+/* --------------------------------- Shared ---------------------------------- */
+
+function mirror(dir, { upsert, remove }, log = () => {}) {
+  const pushed = new Map(); // key -> sha256
+  let stopped = false;
 
   async function tick() {
     if (stopped) return;
@@ -62,10 +124,9 @@ export function startMirror(dir, cfg, log = () => {}) {
       const names = fs.existsSync(dir) ? fs.readdirSync(dir) : [];
       const seen = new Set();
       for (const name of names) {
-        const full = path.join(dir, name);
         let buf;
         try {
-          buf = fs.readFileSync(full);
+          buf = fs.readFileSync(path.join(dir, name));
         } catch {
           continue;
         }
