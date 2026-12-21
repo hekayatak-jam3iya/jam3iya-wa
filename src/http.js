@@ -59,7 +59,8 @@ export function createApp({ wa, cfg, log = () => {} }) {
   });
 
   // Everything the app needs to draw the linking screen itself, with the API token.
-  app.get('/qr-data', apiAuth, (req, res) => {
+  app.get('/qr-data', apiAuth, async (req, res) => {
+    await wa.ensureConnected();
     const s = wa.status();
     res.json({
       ok: true,
@@ -85,10 +86,12 @@ export function createApp({ wa, cfg, log = () => {} }) {
 
   app.post('/pair', pairAuth, async (req, res) => {
     try {
+      wa.touch();
       const phone = req.body?.phone || cfg.phone;
       const out = await wa.requestPairingCode(phone);
       res.json({ ok: true, ...out, phone: String(phone).replace(/\D/g, '') });
     } catch (err) {
+      log(`pair error: ${err.message} (status ${err.statusCode || 500})`);
       res.status(err.statusCode || 500).json({ ok: false, error: err.message });
     }
   });
@@ -137,8 +140,11 @@ export function createApp({ wa, cfg, log = () => {} }) {
 
   // PNG of the live QR: what the app shows in an <img> and refreshes every ~20s.
   app.get('/qr.png', pairAuth, async (req, res) => {
+    await wa.ensureConnected();
     const s = wa.status();
     if (s.connected) return res.status(409).json({ ok: false, error: 'already_connected' });
+    // First call after a cold start has to wait for WhatsApp to hand over a QR.
+    if (!wa.qrData && typeof wa.waitForQr === 'function') await wa.waitForQr(8000);
     if (!wa.qrData) return res.status(404).json({ ok: false, error: 'no_qr_yet' });
     try {
       const png = await QRCode.toBuffer(wa.qrData, { type: 'png', width: 512, margin: 2 });
@@ -150,13 +156,15 @@ export function createApp({ wa, cfg, log = () => {} }) {
   });
 
   // Small status the app polls to know when the linking finished.
-  app.get('/status', pairAuth, (req, res) => {
+  app.get('/status', pairAuth, async (req, res) => {
+    await wa.ensureConnected();
     const s = wa.status();
     res.set('cache-control', 'no-store');
     res.json({ ok: true, state: s.state, connected: s.connected, me: s.me, phone: s.phone });
   });
 
-  app.get('/qr', setupAuth, (req, res) => {
+  app.get('/qr', setupAuth, async (req, res) => {
+    await wa.ensureConnected();
     const s = wa.status();
     const k = encodeURIComponent(String(req.query.k || ''));
     res.type('html').send(page(s, k));
