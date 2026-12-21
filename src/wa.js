@@ -175,6 +175,40 @@ export class WaService {
     }
   }
 
+  teardown() {
+    if (this.sock) {
+      try {
+        this.sock.ev.removeAllListeners('connection.update');
+        this.sock.end?.(undefined);
+      } catch {
+        /* ignore */
+      }
+    }
+    this.sock = null;
+    this.qr = null;
+    this.qrData = null;
+    this.qrSvg = null;
+    this.pairing = null;
+    this.state = 'idle';
+  }
+
+  waitForQr(timeoutMs = 25_000) {
+    if (this.state === 'qr' && this.qr) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const started = Date.now();
+      const timer = setInterval(() => {
+        if (this.state === 'qr' && this.qr) {
+          clearInterval(timer);
+          resolve(true);
+        } else if (Date.now() - started > timeoutMs) {
+          clearInterval(timer);
+          resolve(false);
+        }
+      }, 250);
+      timer.unref?.();
+    });
+  }
+
   async requestPairingCode(phone = this.cfg.phone) {
     if (this.state === 'open') {
       throw Object.assign(new Error('already connected as a device; nothing to link'), { statusCode: 409 });
@@ -182,15 +216,14 @@ export class WaService {
     if (this.pairing && Date.now() < this.pairing.expiresAt) {
       return { code: this.pairing.code, expiresAt: this.pairing.expiresAt, reused: true };
     }
-    if (!this.sock) {
-      await this.connect();
+    // WhatsApp only accepts a pairing-code request on a socket that has just been
+    // offered its first QR, so: fresh socket, wait for the qr event, then ask at once.
+    this.teardown();
+    await this.connect();
+    const gotQr = await this.waitForQr(25_000);
+    if (!gotQr || !this.sock) {
+      throw new NotConnectedError('WhatsApp has not offered a QR yet; try again in a few seconds');
     }
-    // Give the socket a moment to reach WhatsApp before asking for the code.
-    const deadline = Date.now() + 15_000;
-    while (!this.sock && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 250));
-    }
-    if (!this.sock) throw new NotConnectedError('socket is not up yet; try again in a few seconds');
     const digits = String(phone).replace(/\D/g, '');
     let code;
     try {
