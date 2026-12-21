@@ -129,7 +129,7 @@ export function createApp({ wa, cfg, log = () => {} }) {
 
     try {
       const out = await wa.sendImage({ to, buffer: image.buffer, caption, mimetype: image.mimetype });
-      log(`sent ${image.buffer.length}B to ${out.to}`);
+      log(`sent ${image.buffer.length}B ${image.mimetype || ''} to ${out.to} id=${out.id || '-'} caption="${caption.slice(0, 70)}"`);
       res.json({ ok: true, ...out, bytes: image.buffer.length, mimetype: image.mimetype });
     } catch (err) {
       limiter.refund(verdict.stamp);
@@ -181,7 +181,7 @@ export function createApp({ wa, cfg, log = () => {} }) {
     }
     try {
       const out = await wa.sendText({ to, text });
-      log(`sent text (${text.length} chars) to ${out.to}`);
+      log(`sent text (${text.length} chars) to ${out.to} id=${out.id || '-'} body="${text.slice(0, 50)}"`);
       res.json({ ok: true, ...out });
     } catch (err) {
       limiter.refund(verdict.stamp);
