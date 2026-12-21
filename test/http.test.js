@@ -20,6 +20,8 @@ function fakeWa() {
   return {
     sent,
     state: 'open',
+    touch() {},
+    async ensureConnected() {},
     status() {
       return { state: this.state, connected: this.state === 'open', me: '201023116355:1@s.whatsapp.net', phone: cfg.phone, qr: { available: false }, pairing: null, lastError: null, sends: { lastHour: 0, last24h: 0 }, uptimeSeconds: 1 };
     },
