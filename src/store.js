@@ -94,19 +94,29 @@ export async function hydratePg(pool, table, dir, log = () => {}) {
 
 export function startMirrorPg(pool, table, dir, log = () => {}) {
   const t = safeTable(table);
-  // Never let an unlinked (QR-state) socket overwrite a good registered session.
-  const keepGoodCreds = (key, buf) => {
-    if (key !== 'creds.json') return true;
+  // Never replace a good linked session with an unlinked (QR-state) one.
+  // Baileys can keep creds.registered=false even after a QR link, so the payload alone
+  // cannot tell us: compare against what the database already holds.
+  const storedRegistered = async () => {
     try {
-      const parsed = JSON.parse(buf.toString('utf8'));
-      if (parsed && parsed.registered === false) return false;
-    } catch { /* unreadable: let it through */ }
-    return true;
+      const { rows } = await pool.query(
+        `select convert_from(decode(value, 'base64'), 'UTF8')::json->>'registered' as reg from ${t} where key = 'creds.json'`,
+      );
+      return rows[0] ? rows[0].reg === 'true' : false;
+    } catch {
+      return false;
+    }
   };
   const upsert = async (key, buf) => {
-    if (!keepGoodCreds(key, buf)) {
-      log('mirror: skipping unregistered creds.json so the saved session survives');
-      return;
+    if (key === 'creds.json') {
+      let incoming = null;
+      try { incoming = JSON.parse(buf.toString('utf8')); } catch { incoming = null; }
+      if (incoming && incoming.registered === false) {
+        if (await storedRegistered()) {
+          log('mirror: keeping the linked session, ignoring unlinked creds');
+          return;
+        }
+      }
     }
     await pool.query(
       `insert into ${t} (key, value, updated_at) values ($1, $2, now())
