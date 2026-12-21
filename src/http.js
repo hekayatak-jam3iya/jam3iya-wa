@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import express from 'express';
+import QRCode from 'qrcode';
 import { loadImage } from './image.js';
 import { RateLimiter } from './limits.js';
 import { NotConnectedError } from './wa.js';
@@ -132,6 +133,27 @@ export function createApp({ wa, cfg, log = () => {} }) {
       const status = err instanceof NotConnectedError ? 503 : err.statusCode || 502;
       res.status(status).json({ ok: false, error: err.message });
     }
+  });
+
+  // PNG of the live QR: what the app shows in an <img> and refreshes every ~20s.
+  app.get('/qr.png', pairAuth, async (req, res) => {
+    const s = wa.status();
+    if (s.connected) return res.status(409).json({ ok: false, error: 'already_connected' });
+    if (!wa.qrData) return res.status(404).json({ ok: false, error: 'no_qr_yet' });
+    try {
+      const png = await QRCode.toBuffer(wa.qrData, { type: 'png', width: 512, margin: 2 });
+      res.set('cache-control', 'no-store, max-age=0');
+      res.type('png').send(png);
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // Small status the app polls to know when the linking finished.
+  app.get('/status', pairAuth, (req, res) => {
+    const s = wa.status();
+    res.set('cache-control', 'no-store');
+    res.json({ ok: true, state: s.state, connected: s.connected, me: s.me, phone: s.phone });
   });
 
   app.get('/qr', setupAuth, (req, res) => {
