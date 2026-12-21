@@ -19,12 +19,17 @@ try {
     process.env.PGPORT = String(raw.pg.port || 5432);
     process.env.PGSSLMODE = 'require';
   }
+  if (raw.supabase) {
+    if (raw.supabase.url) config.supabaseUrl = String(raw.supabase.url).replace(/\/$/, '');
+    if (raw.supabase.key) config.supabaseKey = raw.supabase.key;
+    if (raw.supabase.table) config.supabaseTable = raw.supabase.table;
+  }
   const passFile = raw.pgpassFile || '/etc/secrets/pgpass';
   if (fs.existsSync(passFile)) {
     const pass = fs.readFileSync(passFile, 'utf8').trim();
     if (pass) process.env.PGPASSWORD = pass;
   }
-  log(`secret config loaded: store=${config.authStore} host=${process.env.PGHOST || '-'} user=${process.env.PGUSER || '-'} db=${process.env.PGDATABASE || '-'} port=${process.env.PGPORT || '-'} password=${process.env.PGPASSWORD ? 'set' : 'missing'} keys=${Object.keys(raw.pg || {}).join(',')}`);
+  log(`secret config loaded: store=${config.authStore} supabaseUrl=${config.supabaseUrl || '-'} supabaseKey=${config.supabaseKey ? 'set' : 'missing'} table=${config.supabaseTable || '-'} pg=${process.env.PGHOST || '-'}`);
 } catch (err) {
   log(`no secret file (${SECRETS_FILE}): ${err.code || err.message}`);
 }
