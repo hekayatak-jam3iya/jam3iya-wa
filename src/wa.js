@@ -49,6 +49,34 @@ export class WaService {
     this.mirror = null;
     this.queue = Promise.resolve();
     this.sends = [];
+    // The socket is only kept alive while someone is looking at the linking screen
+    // (or after the number is linked). Otherwise WhatsApp gets a QR every 20s, 24/7,
+    // which is exactly the traffic it throttles.
+    this.lastActivity = Date.now();
+    this.idleTimer = setInterval(() => this.reapIdle(), 10_000);
+    this.idleTimer.unref?.();
+  }
+
+  touch() {
+    this.lastActivity = Date.now();
+  }
+
+  get linked() {
+    return Boolean(this.me) || this.state === 'open';
+  }
+
+  reapIdle() {
+    if (this.linked) return;
+    if (Date.now() - this.lastActivity < (this.cfg.idleDisconnectMs || 120_000)) return;
+    if (!this.sock) return;
+    this.log('idle: dropping the unlinked socket to stop the QR churn');
+    this.teardown();
+  }
+
+  async ensureConnected() {
+    this.touch();
+    if (this.linked || this.sock) return;
+    await this.connect();
   }
 
   status() {
@@ -94,7 +122,15 @@ export class WaService {
       }
       this.mirror = startMirrorPg(this.pool, this.cfg.pgTable, this.cfg.authDir, this.log);
     }
-    await this.connect();
+    // Connected lazily: on the first request that needs WhatsApp, or right away if a
+    // saved session exists (so sending keeps working after a restart).
+    try {
+      const mod = await import('baileys');
+      const { state } = await mod.useMultiFileAuthState(this.cfg.authDir);
+      if (state.creds?.registered) await this.connect();
+    } catch {
+      /* no saved session yet: stay idle until someone asks */
+    }
   }
 
   async connect() {
@@ -157,6 +193,11 @@ export class WaService {
           if (loggedOut) return;
           // A pending pairing code is invalidated by a restart, so wait it out.
           const pairingPending = this.pairing && Date.now() < this.pairing.expiresAt;
+          const idle = !this.linked && Date.now() - this.lastActivity > (this.cfg.idleDisconnectMs || 120_000);
+          if (idle && !pairingPending) {
+            this.log('connection closed while idle; not reconnecting until someone asks');
+            return;
+          }
           const waitMs = pairingPending ? Math.max(3000, this.pairing.expiresAt - Date.now()) : 3000;
           clearTimeout(this.reconnectTimer);
           this.reconnectTimer = setTimeout(() => this.connect().catch((e) => this.log(`reconnect: ${e.message}`)), waitMs);
