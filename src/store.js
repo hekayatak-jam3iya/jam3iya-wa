@@ -100,9 +100,9 @@ export function startMirrorPg(pool, table, dir, log = () => {}) {
   const storedRegistered = async () => {
     try {
       const { rows } = await pool.query(
-        `select convert_from(decode(value, 'base64'), 'UTF8')::json->>'registered' as reg from ${t} where key = 'creds.json'`,
+        `select coalesce(nullif(convert_from(decode(value, 'base64'), 'UTF8')::json->>'me', ''), '') as me from ${t} where key = 'creds.json'`,
       );
-      return rows[0] ? rows[0].reg === 'true' : false;
+      return rows[0] ? rows[0].me !== '' : false;
     } catch {
       return false;
     }
@@ -111,7 +111,7 @@ export function startMirrorPg(pool, table, dir, log = () => {}) {
     if (key === 'creds.json') {
       let incoming = null;
       try { incoming = JSON.parse(buf.toString('utf8')); } catch { incoming = null; }
-      if (incoming && incoming.registered === false) {
+      if (incoming && !incoming.me) {
         if (await storedRegistered()) {
           log('mirror: keeping the linked session, ignoring unlinked creds');
           return;
