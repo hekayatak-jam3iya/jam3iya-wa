@@ -163,6 +163,33 @@ export function createApp({ wa, cfg, log = () => {} }) {
     res.json({ ok: true, state: s.state, connected: s.connected, me: s.me, phone: s.phone });
   });
 
+  app.post('/send-text', apiAuth, async (req, res) => {
+    const body = req.body || {};
+    const to = String(body.to || body.phone || '').trim();
+    const text = String(body.text ?? '');
+    if (!to) return res.status(400).json({ ok: false, error: 'to is required' });
+    if (!text.trim()) return res.status(400).json({ ok: false, error: 'text is required' });
+
+    const verdict = limiter.take();
+    if (!verdict.ok) {
+      return res.status(429).json({
+        ok: false,
+        error: verdict.reason,
+        retryAfterSeconds: verdict.retryAfterSeconds,
+        limitPerHour: cfg.perHour,
+      });
+    }
+    try {
+      const out = await wa.sendText({ to, text });
+      log(`sent text (${text.length} chars) to ${out.to}`);
+      res.json({ ok: true, ...out });
+    } catch (err) {
+      limiter.refund(verdict.stamp);
+      const status = err instanceof NotConnectedError ? 503 : err.statusCode || 502;
+      res.status(status).json({ ok: false, error: err.message });
+    }
+  });
+
   app.get('/qr', setupAuth, async (req, res) => {
     await wa.ensureConnected();
     const s = wa.status();
