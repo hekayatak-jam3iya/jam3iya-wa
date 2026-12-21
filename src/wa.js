@@ -125,6 +125,7 @@ export class WaService {
         const { connection, lastDisconnect, qr } = update;
         if (qr) {
           this.qr = qr;
+          this.qrData = qr;
           this.qrAt = Date.now();
           this.state = 'qr';
           try {
@@ -138,6 +139,7 @@ export class WaService {
           this.state = 'open';
           this.me = jidNormalizedUser(sock.user?.id || '');
           this.qr = null;
+          this.qrData = null;
           this.qrSvg = null;
           this.pairing = null;
           this.lastError = null;
