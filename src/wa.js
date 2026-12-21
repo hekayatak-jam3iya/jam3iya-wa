@@ -132,7 +132,7 @@ export class WaService {
     try {
       const mod = await import('baileys');
       const { state } = await mod.useMultiFileAuthState(this.cfg.authDir);
-      if (state.creds?.registered) await this.connect();
+      if (state.creds?.registered || state.creds?.me) await this.connect();
     } catch {
       /* no saved session yet: stay idle until someone asks */
     }
