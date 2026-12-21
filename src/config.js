@@ -18,8 +18,9 @@ export const config = {
   // Token that guards the pairing pages. Falls back to the API token.
   setupToken: process.env.WA_SETUP_TOKEN || process.env.WA_API_TOKEN || '',
   authDir,
-  // Auth-state mirror: "file" (local disk) or "supabase" (survives restarts on hosts with no disk).
+  // Auth-state mirror: "file" (local disk), "supabase" (REST) or "postgres" (direct, survives restarts).
   authStore: (process.env.WA_AUTH_STORE || 'file').toLowerCase(),
+  pgTable: process.env.WA_PG_TABLE || 'public.wa_auth',
   supabaseUrl: (process.env.SUPABASE_URL || '').replace(/\/$/, ''),
   supabaseKey: process.env.SUPABASE_SERVICE_KEY || process.env.SUPABASE_KEY || '',
   supabaseTable: process.env.SUPABASE_TABLE || 'wa_auth',
@@ -42,6 +43,9 @@ export function assertConfig(cfg = config) {
   if (!cfg.phone || cfg.phone.length < 10) problems.push('WA_PHONE looks wrong');
   if (cfg.authStore === 'supabase' && (!cfg.supabaseUrl || !cfg.supabaseKey)) {
     problems.push('WA_AUTH_STORE=supabase needs SUPABASE_URL and SUPABASE_SERVICE_KEY');
+  }
+  if (cfg.authStore === 'postgres' && !process.env.PGHOST) {
+    problems.push('WA_AUTH_STORE=postgres needs PGHOST/PGUSER/PGPASSWORD/PGDATABASE');
   }
   return problems;
 }
