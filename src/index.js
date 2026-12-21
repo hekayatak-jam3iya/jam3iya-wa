@@ -24,7 +24,7 @@ try {
     const pass = fs.readFileSync(passFile, 'utf8').trim();
     if (pass) process.env.PGPASSWORD = pass;
   }
-  log(`secret config loaded: store=${config.authStore} host=${process.env.PGHOST || '-'} password=${process.env.PGPASSWORD ? 'set' : 'missing'}`);
+  log(`secret config loaded: store=${config.authStore} host=${process.env.PGHOST || '-'} user=${process.env.PGUSER || '-'} db=${process.env.PGDATABASE || '-'} port=${process.env.PGPORT || '-'} password=${process.env.PGPASSWORD ? 'set' : 'missing'} keys=${Object.keys(raw.pg || {}).join(',')}`);
 } catch (err) {
   log(`no secret file (${SECRETS_FILE}): ${err.code || err.message}`);
 }
