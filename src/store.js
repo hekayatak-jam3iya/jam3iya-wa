@@ -206,3 +206,36 @@ function mirror(dir, { upsert, remove }, log = () => {}) {
     },
   };
 }
+
+/* ------------------------------ Session token ------------------------------ */
+// The send token is bound to the linked WhatsApp session: a new device link
+// rotates it, and unlinking revokes it.
+
+export async function getSessionToken(pool) {
+  const { rows } = await pool.query(
+    'select token, session_jid, created_at, revoked_at from wa_session where id = 1',
+  );
+  if (!rows.length || rows[0].revoked_at) return null;
+  return {
+    token: rows[0].token,
+    jid: rows[0].session_jid,
+    createdAt: new Date(rows[0].created_at).getTime(),
+  };
+}
+
+export async function rotateSessionToken(pool, jid) {
+  const token = crypto.randomBytes(32).toString('hex');
+  await pool.query(
+    `insert into wa_session (id, token, session_jid, created_at, revoked_at)
+     values (1, $1, $2, now(), null)
+     on conflict (id) do update
+       set token = excluded.token, session_jid = excluded.session_jid,
+           created_at = now(), revoked_at = null`,
+    [token, jid],
+  );
+  return token;
+}
+
+export async function revokeSessionToken(pool) {
+  await pool.query('update wa_session set revoked_at = now() where id = 1 and revoked_at is null');
+}
