@@ -6,7 +6,7 @@ import baileys, {
   DisconnectReason,
   jidNormalizedUser,
 } from 'baileys';
-import { hydrate, startMirror, hydratePg, startMirrorPg, pgPool } from './store.js';
+import { hydrate, startMirror, hydratePg, startMirrorPg, pgPool, getSessionToken, rotateSessionToken, revokeSessionToken } from './store.js';
 
 const makeWASocket = baileys;
 
@@ -49,6 +49,7 @@ export class WaService {
     this.qrAt = null;
     this.pairing = null;
     this.lastError = null;
+    this.sessionToken = null; // { token, jid, createdAt } — the send token bound to the link
     this.startedAt = Date.now();
     this.reconnectTimer = null;
     this.mirror = null;
@@ -127,6 +128,14 @@ export class WaService {
       }
       this.mirror = startMirrorPg(this.pool, this.cfg.pgTable, this.cfg.authDir, this.log);
     }
+    if (this.pool) {
+      try {
+        this.sessionToken = await getSessionToken(this.pool);
+      } catch (err) {
+        this.log(`session token read failed: ${err.message}`);
+      }
+    }
+
     // Connected lazily: on the first request that needs WhatsApp, or right away if a
     // saved session exists (so sending keeps working after a restart).
     try {
@@ -185,10 +194,12 @@ export class WaService {
           this.pairing = null;
           this.lastError = null;
           this.log(`connected as ${this.me}`);
+          await this.syncToken();
         }
         if (connection === 'close') {
           const code = lastDisconnect?.error?.output?.statusCode;
           const loggedOut = code === DisconnectReason.loggedOut;
+          if (loggedOut) await this.dropToken('the device was unlinked');
           if (this.sock === sock) this.sock = null;
           this.qr = null;
           this.qrSvg = null;
@@ -308,6 +319,43 @@ export class WaService {
       }, 500);
       timer.unref?.();
     });
+  }
+
+  getToken() {
+    return this.sessionToken || null;
+  }
+
+  // The send token follows the link: a new device gets a new token, unlinking kills it.
+  async syncToken() {
+    if (!this.pool || !this.me) return;
+    try {
+      const active = this.sessionToken || (await getSessionToken(this.pool));
+      if (active && active.jid === this.me) {
+        this.sessionToken = active;
+        return;
+      }
+      const token = await rotateSessionToken(this.pool, this.me);
+      this.sessionToken = { token, jid: this.me, createdAt: Date.now() };
+      this.log(`session token rotated for ${this.me}`);
+    } catch (err) {
+      this.log(`session token rotate failed: ${err.message}`);
+    }
+  }
+
+  async dropToken(why) {
+    if (!this.pool) return;
+    try {
+      await revokeSessionToken(this.pool);
+      this.sessionToken = null;
+      this.log(`session token revoked: ${why}`);
+    } catch (err) {
+      this.log(`session token revoke failed: ${err.message}`);
+    }
+  }
+
+  tokenGraceActive(graceMs = this.cfg.tokenGraceMs || 0) {
+    if (!this.sessionToken) return true; // no session token yet: nothing to revoke
+    return Date.now() - this.sessionToken.createdAt < graceMs;
   }
 
   async sendText({ to, text }) {
