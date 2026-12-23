@@ -34,7 +34,7 @@ export const config = {
     .map((s) => s.trim())
     .filter(Boolean),
   // How long the old static token keeps working after a session token appears (zero-downtime rollover).
-  tokenGraceMs: int(process.env.WA_TOKEN_GRACE_MINUTES, 1440) * 60_000,
+  tokenGraceMs: int(process.env.WA_TOKEN_GRACE_MINUTES, 10080) * 60_000,
   logLevel: process.env.WA_LOG_LEVEL || 'warn',
   debug: bool(process.env.WA_DEBUG, false),
 };
