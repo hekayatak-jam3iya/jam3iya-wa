@@ -40,10 +40,39 @@ export function createApp({ wa, cfg, log = () => {} }) {
 
   app.use(express.json({ limit: '9mb' }));
 
+  const sessionToken = () => (typeof wa.getToken === 'function' ? wa.getToken() : null);
+
+  // Sending needs the token that belongs to the live link. The old static token keeps
+  // working only for a grace window after a session token appears, so a rollout does not
+  // drop traffic while the proxy picks the new token up.
   const apiAuth = (req, res, next) => {
-    if (!cfg.apiToken) return res.status(500).json({ ok: false, error: 'server_misconfigured', detail: 'WA_API_TOKEN is not set' });
-    if (!safeEqual(tokenFrom(req), cfg.apiToken)) return res.status(401).json({ ok: false, error: 'unauthorized' });
-    next();
+    const given = tokenFrom(req);
+    if (!given) return res.status(401).json({ ok: false, error: 'unauthorized' });
+    const active = sessionToken();
+    if (active && safeEqual(given, active.token)) {
+      if (wa.status().state !== 'open') {
+        return res.status(503).json({ ok: false, error: 'WhatsApp is not connected yet' });
+      }
+      return next();
+    }
+    if (cfg.apiToken && safeEqual(given, cfg.apiToken)) {
+      if (!active || wa.tokenGraceActive(cfg.tokenGraceMs)) return next();
+      return res.status(401).json({ ok: false, error: 'token_revoked' });
+    }
+    return res.status(401).json({ ok: false, error: 'token_revoked' });
+  };
+
+  // Linking and status routes must work before a session token exists: accept the setup
+  // token, the static app token, or the live session token.
+  const anyAuth = (req, res, next) => {
+    const given = tokenFrom(req);
+    if (!given) return res.status(401).json({ ok: false, error: 'unauthorized' });
+    const active = sessionToken();
+    const setup = cfg.setupToken || cfg.apiToken;
+    if ((active && safeEqual(given, active.token)) || (setup && safeEqual(given, setup)) || (cfg.apiToken && safeEqual(given, cfg.apiToken))) {
+      return next();
+    }
+    return res.status(401).json({ ok: false, error: 'unauthorized' });
   };
 
   const setupAuth = (req, res, next) => {
@@ -59,7 +88,7 @@ export function createApp({ wa, cfg, log = () => {} }) {
   });
 
   // Everything the app needs to draw the linking screen itself, with the API token.
-  app.get('/qr-data', apiAuth, async (req, res) => {
+  app.get('/qr-data', anyAuth, async (req, res) => {
     await wa.ensureConnected();
     const s = wa.status();
     res.json({
@@ -70,6 +99,7 @@ export function createApp({ wa, cfg, log = () => {} }) {
       phone: s.phone,
       qr: s.qr.available ? { available: true, svg: s.qr.svg, data: wa.qrData || null } : { available: false },
       pairing: s.pairing,
+      token: (sessionToken() || {}).token || null,
     });
   });
 
@@ -99,6 +129,7 @@ export function createApp({ wa, cfg, log = () => {} }) {
   app.post('/logout', setupAuth, async (req, res) => {
     try {
       await wa.logout();
+      if (typeof wa.dropToken === 'function') await wa.dropToken('logout was requested');
       res.json({ ok: true, state: wa.status().state });
     } catch (err) {
       res.status(500).json({ ok: false, error: err.message });
