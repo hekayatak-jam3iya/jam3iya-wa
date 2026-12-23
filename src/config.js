@@ -29,7 +29,9 @@ export const config = {
   perDay: int(process.env.WA_MAX_PER_DAY, 120),
   minGapMs: int(process.env.WA_MIN_GAP_MS, 8000),
   maxImageBytes: int(process.env.WA_MAX_IMAGE_BYTES, 5 * 1024 * 1024),
-  allowOrigins: (process.env.WA_ALLOW_ORIGINS || 'https://jam3iya-mobile.pages.dev')
+  allowOrigins: (process.env.WA_ALLOW_ORIGINS || 'https://jam3iya-mobile.pages.dev'),
+  // How long the old static token keeps working after a session token appears (zero-downtime rollover).
+  tokenGraceMs: int(process.env.WA_TOKEN_GRACE_MINUTES, 1440) * 60_000
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean),
