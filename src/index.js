@@ -52,6 +52,15 @@ server.listen(config.port, () => {
   wa.start().catch((err) => log(`wa start failed: ${err.message}`));
 });
 
+// Memory watchdog: one line a minute, so a slow leak shows up in the logs as a trend
+// instead of only as an out-of-memory crash. Off the request path, never awaited.
+const mb = (n) => Math.round(n / 1048576);
+setInterval(() => {
+  const m = process.memoryUsage();
+  const s = wa.mirror?.stats?.() || {};
+  log(`mem rss=${mb(m.rss)}MB heap=${mb(m.heapUsed)}/${mb(m.heapTotal)}MB ext=${mb(m.external)}MB uptime=${Math.round(process.uptime())}s mirror=${JSON.stringify(s)}`);
+}, 60_000).unref();
+
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => {
     log(`${sig}: shutting down`);
