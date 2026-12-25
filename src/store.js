@@ -147,42 +147,77 @@ export function startMirrorPg(pool, table, dir, log = () => {}) {
 /* --------------------------------- Shared ---------------------------------- */
 
 function mirror(dir, { upsert, remove }, log = () => {}) {
-  const pushed = new Map(); // key -> sha256
+  const pushed = new Map(); // key -> stamp (size:mtime) or sha256 for creds.json
+  const stats = { ticks: 0, upserts: 0, removes: 0, files: 0, skipped: 0 };
   let stopped = false;
+  let running = false;
 
   async function tick() {
-    if (stopped) return;
+    // Never let two scans overlap: a slow database turns a 3s timer into a pile-up.
+    if (stopped || running) return;
+    running = true;
     try {
       const names = fs.existsSync(dir) ? fs.readdirSync(dir) : [];
+      stats.files = names.length;
       const seen = new Set();
       for (const name of names) {
-        let buf;
+        seen.add(name);
+        const full = path.join(dir, name);
+        let st;
         try {
-          buf = fs.readFileSync(path.join(dir, name));
+          st = fs.statSync(full);
         } catch {
           continue;
         }
-        seen.add(name);
-        const h = hash(buf);
-        if (pushed.get(name) === h) continue;
-        await upsert(name, buf);
-        pushed.set(name, h);
+        // Skip files that have not changed since the last scan without reading them.
+        // creds.json is always checked by content: it is the one file where a same-size
+        // rewrite in the same millisecond would matter.
+        const stamp = `${st.size}:${st.mtimeMs}`;
+        if (name !== 'creds.json' && pushed.get(name) === stamp) {
+          stats.skipped += 1;
+          continue;
+        }
+        let buf;
+        try {
+          buf = fs.readFileSync(full);
+        } catch {
+          continue;
+        }
+        if (name === 'creds.json') {
+          const h = hash(buf);
+          if (pushed.get(name) === h) {
+            stats.skipped += 1;
+            continue;
+          }
+          await upsert(name, buf);
+          pushed.set(name, h);
+        } else {
+          await upsert(name, buf);
+          pushed.set(name, stamp);
+        }
+        stats.upserts += 1;
       }
       for (const key of [...pushed.keys()]) {
         if (!seen.has(key)) {
           await remove(key);
           pushed.delete(key);
+          stats.removes += 1;
         }
       }
     } catch (err) {
       log(`mirror error: ${err.message}`);
+    } finally {
+      running = false;
+      stats.ticks += 1;
     }
   }
 
-  const timer = setInterval(tick, 3000);
+  // A full directory scan every 3s on a 512MB box is wasted work: the watcher below
+  // pushes real changes immediately, so the sweep only needs to catch missed events.
+  const timer = setInterval(tick, 30_000);
   timer.unref?.();
 
-  // Watch the directory too, so a fresh creds file is saved right away instead of up to 3s later.
+  // Watch the directory too, so a fresh creds file is saved right away instead of waiting for the next sweep.
   let watcher = null;
   let debounce = null;
   try {
@@ -198,6 +233,7 @@ function mirror(dir, { upsert, remove }, log = () => {}) {
 
   tick();
   return {
+    stats: () => ({ ...stats }),
     stop() {
       stopped = true;
       clearInterval(timer);
